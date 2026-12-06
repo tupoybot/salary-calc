@@ -166,7 +166,9 @@ jobs:
           SERVICE_URL: ${{ steps.revision.outputs.url }}
         run: |
           set -euo pipefail
-          http=(curl --fail --silent --show-error --retry 4 --retry-delay 3 --max-time 35)
+          # A new revision can be ACTIVE before its public endpoint starts routing requests.
+          http=(curl --fail --silent --show-error --retry 10 --retry-all-errors
+                --retry-delay 3 --retry-max-time 60 --max-time 35)
           "${http[@]}" "$SERVICE_URL/healthz" | jq -e '.status == "ok"'
           "${http[@]}" "$SERVICE_URL/" -o "$RUNNER_TEMP/salary-calc.html"
           grep -q '/static/app.js' "$RUNNER_TEMP/salary-calc.html"
