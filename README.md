@@ -85,6 +85,12 @@ GitHub Actions собирает образ и публикует его в GHCR:
 ghcr.io/tupoybot/salary-calc:latest
 ```
 
+## Деплой в Yandex Cloud
+
+После пуша в `main` workflow `Docker` запускает тесты, публикует образ в GHCR и переносит его в Yandex Container Registry. В Serverless Containers разворачивается образ по digest. Пайплайн проверяет страницу, статические файлы и расчёт по публичному HTTPS-адресу из сводки запуска. Запустить тот же workflow вручную можно командой `gh workflow run docker.yml --ref main`.
+
+Для деплоя нужны переменные репозитория `YC_CONTAINER_ID`, `YC_REGISTRY_ID`, `YC_DEPLOY_SA_ID` и `YC_RUNTIME_SA_ID`. GitHub Actions получает временный IAM-токен через OIDC для ветки `main`. У аккаунта деплоя есть доступ на публикацию образов в реестр, обновление контейнера и использование аккаунта запуска. Аккаунт запуска читает образы из реестра. Домен для проверки выдаёт Serverless Containers.
+
 ## Локальный запуск без Docker
 
 ```bash

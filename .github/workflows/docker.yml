@@ -11,6 +11,9 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-${{ github.ref }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -37,6 +40,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     needs: test
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Checkout
@@ -59,6 +64,7 @@ jobs:
             type=sha,prefix=
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -66,10 +72,116 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-  cleanup:
+  deploy:
+    name: Deploy to Yandex Cloud
     runs-on: ubuntu-latest
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'tupoybot/salary-calc'
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    env:
+      YC_CONTAINER_ID: ${{ vars.YC_CONTAINER_ID }}
+      YC_DEPLOY_SA_ID: ${{ vars.YC_DEPLOY_SA_ID }}
+      YC_REGISTRY_ID: ${{ vars.YC_REGISTRY_ID }}
+      YC_RUNTIME_SA_ID: ${{ vars.YC_RUNTIME_SA_ID }}
+
+    steps:
+      - name: Install deployment tools
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          curl --fail --silent --show-error --retry 3 \
+            https://storage.yandexcloud.net/yandexcloud-yc/install.sh \
+            -o "$RUNNER_TEMP/yc-install.sh"
+          bash "$RUNNER_TEMP/yc-install.sh" -i "$RUNNER_TEMP/yc" -n
+          echo "$RUNNER_TEMP/yc/bin" >> "$GITHUB_PATH"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Promote image and deploy revision
+        id: revision
+        env:
+          SOURCE_DIGEST: ${{ needs.build.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${YC_CONTAINER_ID:?}" "${YC_DEPLOY_SA_ID:?}" "${YC_REGISTRY_ID:?}" \
+            "${YC_RUNTIME_SA_ID:?}" "${SOURCE_DIGEST:?}"
+
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" != "$GITHUB_SHA" ]]; then
+            echo 'A newer commit is on main. Skipping this deployment.'
+            exit 0
+          fi
+
+          oidc_token=$(curl --fail --silent --show-error --max-time 20 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Fgithub.com%2F${GITHUB_REPOSITORY//\//%2F}" \
+            | jq -er '.value | select(length > 0)')
+          echo "::add-mask::$oidc_token"
+          YC_IAM_TOKEN=$(printf '%s' "$oidc_token" | curl --fail --silent --show-error --max-time 20 \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
+            --data-urlencode "audience=$YC_DEPLOY_SA_ID" \
+            --data-urlencode 'subject_token@-' \
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token' \
+            https://auth.yandex.cloud/oauth/token | jq -er '.access_token | select(length > 0)')
+          echo "::add-mask::$YC_IAM_TOKEN"
+          export YC_IAM_TOKEN
+
+          authfile="$RUNNER_TEMP/yc-registry-auth.json"
+          trap 'rm -f "$authfile"' EXIT
+          printf '%s' "$YC_IAM_TOKEN" | skopeo login --authfile "$authfile" \
+            --username iam --password-stdin cr.yandex
+          image="cr.yandex/$YC_REGISTRY_ID/salary-calc"
+          skopeo --override-os linux --override-arch amd64 copy --format v2s2 \
+            --dest-authfile "$authfile" --retry-times 3 --digestfile "$RUNNER_TEMP/image-digest" \
+            "docker://ghcr.io/$GITHUB_REPOSITORY@$SOURCE_DIGEST" \
+            "docker://$image:$GITHUB_SHA"
+          digest=$(cat "$RUNNER_TEMP/image-digest")
+
+          revision=$(yc --no-browser serverless container revision deploy \
+            --container-id "$YC_CONTAINER_ID" --image "$image@$digest" \
+            --service-account-id "$YC_RUNTIME_SA_ID" --cores 1 --memory 256MB \
+            --concurrency 1 --execution-timeout 30s --format json)
+          jq -e --arg digest "$digest" '.status == "ACTIVE" and .image.image_digest == $digest' <<< "$revision"
+          revision_id=$(jq -er .id <<< "$revision")
+          url=$(yc --no-browser serverless container get --id "$YC_CONTAINER_ID" --format json | jq -er .url)
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+          printf '### Yandex Serverless Containers\n\n- URL: %s\n- Revision: %s\n- Image: %s@%s\n' \
+            "$url" "$revision_id" "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the public deployment
+        if: steps.revision.outputs.url != ''
+        env:
+          SERVICE_URL: ${{ steps.revision.outputs.url }}
+        run: |
+          set -euo pipefail
+          http=(curl --fail --silent --show-error --retry 4 --retry-delay 3 --max-time 35)
+          "${http[@]}" "$SERVICE_URL/healthz" | jq -e '.status == "ok"'
+          "${http[@]}" "$SERVICE_URL/" -o "$RUNNER_TEMP/salary-calc.html"
+          grep -q '/static/app.js' "$RUNNER_TEMP/salary-calc.html"
+          "${http[@]}" "$SERVICE_URL/static/app.js" -o /dev/null
+          "${http[@]}" "$SERVICE_URL/static/styles.css" -o /dev/null
+          "${http[@]}" "$SERVICE_URL/api/calculate" -H 'Content-Type: application/json' \
+            --data '{"year":2026,"grossSalary":100000,"advanceDay":25,"salaryDay":10}' \
+            | jq -e '.year == 2026 and (.rows | length) == 12 and .totals.net == 1044000
+                     and .calendar_sources["2026"].fallback == false
+                     and .calendar_sources["2027"].fallback == false'
+
+  cleanup:
+    runs-on: ubuntu-latest
+    needs: [build, deploy]
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}
 
     steps:
       - name: Remove old package versions and workflow runs
